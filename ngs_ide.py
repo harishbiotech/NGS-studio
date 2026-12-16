@@ -1,6 +1,7 @@
-"""NGS IDE - version 0.2  (form-based, no scripting)
+"""NGS IDE - version 0.3  (form-based, no scripting)
 Left: file tree | Top: workflow forms (tabs) | Bottom: Output / Errors / FastQC
-Run inside Ubuntu (WSL2):  python ngs_ide_v2.py
+New in 0.3: full FastQC HTML report inside the app + "Expand" to a big window.
+Run inside Ubuntu (WSL2):  python ngs_ide.py
 """
 import glob
 import os
@@ -10,7 +11,10 @@ import subprocess
 import sys
 import zipfile
 
-from PySide6.QtCore import QDir, QProcess, Qt
+# Chromium (inside QtWebEngine) often cannot use the GPU under WSL; avoid that
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+
+from PySide6.QtCore import QDir, QProcess, Qt, QUrl
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFileSystemModel,
@@ -18,6 +22,12 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QTabWidget,
     QTableWidget, QTableWidgetItem, QTreeView, QVBoxLayout, QWidget,
 )
+
+try:
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    HAVE_WEB = True
+except ImportError:      # the app still works; reports open in the browser instead
+    HAVE_WEB = False
 
 CONDA_ENV = "ngs"
 ERROR_WORDS = ("error", "fatal", "fail", "no such file", "not found",
@@ -38,7 +48,7 @@ def prepare_reads(steps, v):
     r1, r2 = v["r1"], v["r2"]
     raw = " ".join(q(r) for r in (r1, r2) if r)
     steps.append(("Create folders", f"mkdir -p {q(out + '/fastqc')}"))
-    steps.append(("FastQC on raw reads", f"fastqc -t {n} -o {q(out + '/fastqc')} {raw}"))
+    steps.append(("FastQC on raw reads", f"fastqc -t {n} --outdir {q(out + '/fastqc')} {raw}"))
     if v["trim"]:
         t1 = f"{out}/{s}_trimmed_R1.fastq.gz"
         t2 = f"{out}/{s}_trimmed_R2.fastq.gz" if r2 else ""
@@ -134,6 +144,28 @@ class FileField(QWidget):
         return ps[0] if ps else ""
 
 
+class ReportWindow(QWidget):
+    """A big separate window showing one HTML report (FastQC etc.)."""
+
+    def __init__(self, html_path):
+        super().__init__()
+        self.setWindowTitle(os.path.basename(html_path))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        close = QPushButton("Close this window (Esc)")
+        close.clicked.connect(self.close)
+        view = QWebEngineView()
+        view.load(QUrl.fromLocalFile(html_path))
+        lay.addWidget(close)
+        lay.addWidget(view)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
+
 class WorkflowTab(QWidget):
     """One form for a whole workflow (variant calling, bulk RNA-seq...)."""
 
@@ -223,7 +255,7 @@ class QcTab(QWidget):
             self.ide.show_error("Please choose at least one FASTQ file and an output folder.")
             return
         steps = [("Create folders", f"mkdir -p {q(out + '/fastqc')}"),
-                 ("FastQC", f"fastqc -t {self.threads.value()} -o {q(out + '/fastqc')} "
+                 ("FastQC", f"fastqc -t {self.threads.value()} --outdir {q(out + '/fastqc')} "
                             + " ".join(q(f) for f in files))]
         self.ide.start(steps, out)
 
@@ -238,6 +270,7 @@ class NgsIde(QMainWindow):
         self.resize(1300, 800)
         mono = QFont("Monospace", 10)
         self.fastqc_dir = None
+        self.big_window = None
         self.log_lines, self.current_step = [], ""
 
         # LEFT: file explorer
@@ -270,16 +303,34 @@ class NgsIde(QMainWindow):
         self.output.setFont(mono)
         self.errors.setFont(mono)
 
+        # FastQC page = report chooser + [Summary table | Full report]
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Status", "FastQC module", "File"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        open_btn = QPushButton("Open full FastQC reports with graphs (in browser)")
-        open_btn.clicked.connect(self.open_reports)
+
+        self.fastqc_tabs = QTabWidget()
+        self.fastqc_tabs.addTab(self.table, "Summary")
+        if HAVE_WEB:
+            self.web = QWebEngineView()
+            self.fastqc_tabs.addTab(self.web, "Full report")
+
+        self.report_box = QComboBox()
+        self.report_box.currentIndexChanged.connect(self.show_report)
+        expand_btn = QPushButton("Expand to big window")
+        expand_btn.clicked.connect(self.expand_report)
+        browser_btn = QPushButton("Open in browser")
+        browser_btn.clicked.connect(self.open_in_browser)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Report:"))
+        top.addWidget(self.report_box, 1)
+        top.addWidget(expand_btn)
+        top.addWidget(browser_btn)
         self.fastqc_page = QWidget()
         box = QVBoxLayout(self.fastqc_page)
-        box.addWidget(self.table)
-        box.addWidget(open_btn)
+        box.addLayout(top)
+        box.addWidget(self.fastqc_tabs)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self.output, "Output")
@@ -342,14 +393,17 @@ class NgsIde(QMainWindow):
             if self.fastqc_dir and glob.glob(os.path.join(self.fastqc_dir, "*_fastqc.zip")):
                 self.load_fastqc()
                 self.tabs.setCurrentWidget(self.fastqc_page)
+                if HAVE_WEB and self.report_box.count():
+                    self.fastqc_tabs.setCurrentIndex(1)   # show the full report
             return
         hits = [l for l in self.log_lines if any(w in l.lower() for w in ERROR_WORDS)]
         msg = [f"FAILED at step: {self.current_step or 'start'}  (exit code {code})", ""]
-        msg += hits[-15:] or ["(no error keyword found - see last lines below)"] + self.log_lines[-10:]
+        msg += hits[-15:] or (["(no error keyword found - see last lines below)"] + self.log_lines[-10:])
         self.show_error("\n".join(msg))
 
     # ---- FastQC results ----
     def load_fastqc(self):
+        # 1) summary table (PASS / WARN / FAIL) from each report's zip
         rows = []
         for z in sorted(glob.glob(os.path.join(self.fastqc_dir, "*_fastqc.zip"))):
             with zipfile.ZipFile(z) as zf:
@@ -369,15 +423,36 @@ class NgsIde(QMainWindow):
                     item.setForeground(QBrush(QColor("white")))
                 self.table.setItem(i, j, item)
 
-    def open_reports(self):
-        if not self.fastqc_dir:
-            return
+        # 2) list of full HTML reports for the chooser
+        self.report_box.clear()
         for html in sorted(glob.glob(os.path.join(self.fastqc_dir, "*_fastqc.html"))):
-            try:
-                win = subprocess.check_output(["wslpath", "-w", html], text=True).strip()
-                subprocess.Popen(["explorer.exe", win])
-            except Exception as e:
-                self.show_error(f"Could not open {html}: {e}")
+            self.report_box.addItem(os.path.basename(html), html)
+
+    def show_report(self):
+        path = self.report_box.currentData()
+        if HAVE_WEB and path:
+            self.web.load(QUrl.fromLocalFile(path))
+
+    def expand_report(self):
+        path = self.report_box.currentData()
+        if not path:
+            self.show_error("No FastQC report to show yet. Run FastQC first.")
+        elif HAVE_WEB:
+            self.big_window = ReportWindow(path)   # keep a reference alive
+            self.big_window.showMaximized()
+        else:
+            self.open_in_browser()
+
+    def open_in_browser(self):
+        path = self.report_box.currentData()
+        if not path:
+            self.show_error("No FastQC report to show yet. Run FastQC first.")
+            return
+        try:
+            win = subprocess.check_output(["wslpath", "-w", path], text=True).strip()
+            subprocess.Popen(["explorer.exe", win])
+        except Exception as e:
+            self.show_error(f"Could not open {path}: {e}")
 
 
 if __name__ == "__main__":
