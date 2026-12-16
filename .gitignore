@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+test_data/
+test_out/
+*.fastq
+*.fastq.gz
+*.fq
+*.bam
+*.bai
+*.sam
+*.vcf
+*.zip

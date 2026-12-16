@@ -1,0 +1,16 @@
+name: ngs
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python
+  - fastqc
+  - fastp
+  - samtools
+  - bcftools
+  - bwa
+  - hisat2
+  - salmon
+  - pip
+  - pip:
+      - PySide6
